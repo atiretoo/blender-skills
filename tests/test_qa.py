@@ -3,6 +3,7 @@ import os
 import bmesh
 import bpy
 import fixtures as fx
+import numpy as np
 from run_all import TMP, requires_gpu, skill_module
 
 
@@ -123,6 +124,15 @@ def test_review_shots_renders_sheet():
     r = skill_module("blender-asset-qa", "review_shots").run(out=str(TMP / "qa.png"), res=128, mode="wire")
     assert os.path.getsize(r["sheet"]) > 1000 and len(r["views"]) == 4
     assert "QA_Cam" not in bpy.data.objects and len(bpy.data.objects) == 1
+    rs = skill_module("blender-asset-qa", "review_shots")
+    assert rs.run(out=str(TMP / "qa3.png"), res=64, views=["front", "right", "top"])["layout"] == "3x1"
+    r = rs.run(out=str(TMP / "qa5.png"), res=64, views=["front", "right", "back", "left", "top"])
+    assert r["layout"] == "3x2", r
+    im = bpy.data.images.load(r["sheet"])
+    px = im.pixels[:]
+    bpy.data.images.remove(im)
+    corner = px[(64 * 3 - 1) * 4:(64 * 3 - 1) * 4 + 3]  # bottom-right cell is the unused one
+    assert max(corner) < 0.99, corner  # background, not white
 
 
 def test_material_and_texture_delivery_checks():
@@ -158,3 +168,34 @@ def test_material_and_texture_delivery_checks():
     ob.data.materials[1] = None
     r = qa.run(objects=["Crate"])
     assert any("empty/missing material slot" in e for e in r["errors"]), r["errors"]
+
+
+def test_mirrored_object_is_not_inside_out_and_empty_mesh_is_flagged():
+    c = fx.cube("Mirror", location=(0, 0, 1))
+    c.scale = (-1, 1, 1)
+    r = _qa().run(objects=["Mirror"], uv=False)
+    assert r["objects"]["Mirror"]["inside_out_islands"] == 0, r
+    assert any("negative scale" in e for e in r["errors"]), r
+    fx.mesh_object("Hollow", lambda bm: None)
+    r = _qa().run(objects=["Hollow"], uv=False)
+    assert r["errors"] == ["Hollow: mesh has no faces"], r
+
+
+def test_review_shots_material_mode_shows_image_textures():
+    requires_gpu()
+    ob = fx.unwrap(fx.cube("SM_Box", location=(0, 0, 0)))
+    img = bpy.data.images.new("Green", 8, 8)
+    img.generated_color = (0, 1, 0, 1)
+    mat = bpy.data.materials.new("M_Tex")  # viewport color stays default grey: only the texture is green
+    tex = mat.node_tree.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    mat.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    ob.data.materials.append(mat)
+    r = skill_module("blender-asset-qa", "review_shots").run(out=str(TMP / "qa_tex.png"), res=64, mode="material",
+                                                             views=["three_quarter"])
+    im = bpy.data.images.load(r["sheet"])
+    px = np.array(im.pixels[:]).reshape(-1, 4)
+    bpy.data.images.remove(im)
+    green = int(((px[:, 1] > px[:, 0] + 0.2) & (px[:, 1] > px[:, 2] + 0.2)).sum())
+    assert green > 300, f"texture colour not shown ({green} green pixels)"
